@@ -18,6 +18,7 @@ const cartsPath = resolve(storageDirectory, 'customerCarts.json');
 const ordersPath = resolve(storageDirectory, 'customerOrders.json');
 const cataloguePath = resolve(storageDirectory, 'catalogue.json');
 const paymentSettingsPath = resolve(storageDirectory, 'paymentSettings.json');
+const siteStatusPath = resolve(storageDirectory, 'siteStatus.json');
 const sourceManifestPath = resolve(projectRoot, 'src', 'productImages.json');
 const sourceRewardTiersPath = resolve(projectRoot, 'src', 'rewardTiers.json');
 const uploadToken = process.env.PHOTO_UPLOAD_TOKEN || '';
@@ -32,6 +33,8 @@ const maximumImageBytes = 1_500_000;
 const maximumRequestBytes = 2_100_000;
 const derivePassword = promisify(scryptCallback);
 const sessions = new Map();
+const mutationQueue = { current: Promise.resolve() };
+const loginAttempts = new Map();
 const sessionLifetimeMs = 8 * 60 * 60 * 1000;
 const passwordSaltBytes = 16;
 const passwordHashBytes = 64;
@@ -57,6 +60,9 @@ function sendJson(response, status, value) {
   response.writeHead(status, {
     'Cache-Control': 'no-store',
     'Content-Type': 'application/json; charset=utf-8',
+    'X-Content-Type-Options': 'nosniff',
+    'Referrer-Policy': 'strict-origin-when-cross-origin',
+    'X-Frame-Options': 'DENY',
   });
   response.end(JSON.stringify(value));
 }
@@ -97,13 +103,44 @@ function createSession(kind, userId = '') {
   return token;
 }
 
-function sessionUser(customer) {
+function withMutationLock(operation) {
+  const run = mutationQueue.current.then(operation, operation);
+  mutationQueue.current = run.catch(() => undefined);
+  return run;
+}
+
+async function atomicWriteJson(path, value) {
+  return withMutationLock(async () => {
+    await mkdir(storageDirectory, { recursive: true });
+    const temporaryPath = `${path}.${randomUUID()}.tmp`;
+    await writeFile(temporaryPath, `${JSON.stringify(value, null, 2)}\n`, 'utf8');
+    await rename(temporaryPath, path);
+  });
+}
+
+function isLoginLimited(request, key) {
+  const ip = String(request.socket.remoteAddress || 'unknown');
+  const attemptKey = `${ip}:${key}`;
+  const now = Date.now();
+  const attempts = loginAttempts.get(attemptKey) || [];
+  const recent = attempts.filter((timestamp) => now - timestamp < 15 * 60 * 1000);
+  if (recent.length >= 8) {
+    loginAttempts.set(attemptKey, recent);
+    return true;
+  }
+  recent.push(now);
+  loginAttempts.set(attemptKey, recent);
+  return false;
+}
+
+function sessionUser(customer, repeatOfferAvailable = false) {
   return {
     id: customer.id,
     name: customer.name,
     phone: customer.phone,
     email: customer.email,
     welcomeOfferAvailable: !customer.welcomeOfferRedeemedAt,
+    repeatOfferAvailable,
   };
 }
 
@@ -146,10 +183,7 @@ async function readCustomers() {
 }
 
 async function saveCustomers(customers) {
-  await mkdir(storageDirectory, { recursive: true });
-  const temporaryPath = `${customersPath}.${randomUUID()}.tmp`;
-  await writeFile(temporaryPath, `${JSON.stringify(customers, null, 2)}\n`, 'utf8');
-  await rename(temporaryPath, customersPath);
+  await atomicWriteJson(customersPath, customers);
 }
 
 async function parseJsonBody(request, response, message) {
@@ -192,7 +226,10 @@ async function handleCustomerAuth(request, response, action) {
       sendJson(response, 200, { user: null });
       return;
     }
-    sendJson(response, 200, { user: sessionUser(customer) });
+    const orders = await readOrders();
+    const repeatOfferAvailable = orders.some((order) =>
+      order.customerId === customer.id && order.status === 'customer-confirmed');
+    sendJson(response, 200, { user: sessionUser(customer, repeatOfferAvailable) });
     return;
   }
   if (action === 'logout' && request.method === 'POST') {
@@ -208,6 +245,15 @@ async function handleCustomerAuth(request, response, action) {
   }
   const payload = await parseJsonBody(request, response, 'Account details must be valid JSON.');
   if (!payload) return;
+  if (action === 'login') {
+    const identifier = typeof payload.identifier === 'string'
+      ? payload.identifier
+      : typeof payload.email === 'string' ? payload.email : 'unknown';
+    if (isLoginLimited(request, identifier.toLowerCase())) {
+      sendJson(response, 429, { error: 'Too many sign-in attempts. Try again in 15 minutes.' });
+      return;
+    }
+  }
   const customers = await readCustomers();
   let customer;
   if (action === 'register') {
@@ -271,7 +317,10 @@ async function handleCustomerAuth(request, response, action) {
   }
   const token = createSession('customer', customer.id);
   setSessionCookie(response, 'customer', token, request);
-  sendJson(response, action === 'register' ? 201 : 200, { user: sessionUser(customer) });
+  const orders = await readOrders();
+  const repeatOfferAvailable = orders.some((order) =>
+    order.customerId === customer.id && order.status === 'customer-confirmed');
+  sendJson(response, action === 'register' ? 201 : 200, { user: sessionUser(customer, repeatOfferAvailable) });
 }
 
 async function handleCustomerPasswordReset(request, response) {
@@ -343,6 +392,10 @@ async function handleAdminAuth(request, response, action) {
   }
   const payload = await parseJsonBody(request, response, 'Admin sign-in details must be valid JSON.');
   if (!payload) return;
+  if (isLoginLimited(request, 'admin')) {
+    sendJson(response, 429, { error: 'Too many admin sign-in attempts. Try again in 15 minutes.' });
+    return;
+  }
   const suppliedEmail = typeof payload.email === 'string' ? payload.email.trim().toLowerCase() : '';
   const suppliedPassword = typeof payload.password === 'string' ? payload.password : '';
   const emailMatches = Buffer.from(suppliedEmail);
@@ -427,8 +480,7 @@ async function handleCustomersApi(request, response) {
       if (error.code !== 'ENOENT') throw error;
     }
     delete savedCarts[customerId];
-    await mkdir(storageDirectory, { recursive: true });
-    await writeFile(cartsPath, `${JSON.stringify(savedCarts, null, 2)}\n`, 'utf8');
+      await atomicWriteJson(cartsPath, savedCarts);
     sendJson(response, 200, { deleted: true });
     return;
   }
@@ -492,20 +544,54 @@ async function handleCustomerOrders(request, response) {
     return;
   }
   const catalogue = await getCatalogueConfiguration();
-  const soldOutItems = cart.filter((item) => catalogue.products.find((product) => product.id === item.id)?.outOfStock === true);
+  const authoritativeItems = [];
+  const sellingPriceByItem = new Map();
+  for (const submittedItem of cart) {
+    const product = catalogue.products.find((item) => item.id === submittedItem.id);
+    if (!product) {
+      sendJson(response, 409, { error: `Product #${submittedItem.id} is no longer in the current catalogue.` });
+      return;
+    }
+    if (product.outOfStock) {
+      sendJson(response, 409, { error: `These products are out of stock: ${product.name}. Please update your cart.` });
+      return;
+    }
+    const categoryOffer = catalogue.categoryOffers.find((offer) => offer.enabled && offer.category === product.category);
+    const percent = product.discountPercent ?? categoryOffer?.percent ?? 0;
+    const sellingPrice = percent ? Math.round(product.price * (100 - percent) / 100) : product.price;
+    authoritativeItems.push({
+      ...product,
+      price: product.price,
+      ...(percent ? { discountPercent: percent } : {}),
+      quantity: submittedItem.quantity,
+    });
+    sellingPriceByItem.set(product.id, sellingPrice);
+  }
+  const soldOutItems = authoritativeItems.filter((item) => item.outOfStock);
   if (soldOutItems.length) {
     sendJson(response, 409, { error: `These products are out of stock: ${soldOutItems.map((item) => item.name).join(', ')}. Please update your cart.` });
     return;
   }
-  const subtotal = cart.reduce((sum, item) => sum + item.price * item.quantity, 0);
-  const discount = Number.isSafeInteger(payload.discount) ? Math.min(Math.max(payload.discount, 0), subtotal) : 0;
+  const subtotal = authoritativeItems.reduce((sum, item) => sum + item.price * item.quantity, 0);
+  const categorySavings = authoritativeItems.reduce((sum, item) => {
+    const sellingPrice = sellingPriceByItem.get(item.id) ?? item.price;
+    return sum + (item.price - sellingPrice) * item.quantity;
+  }, 0);
+  const confirmedOrderCount = orders.filter((order) => order.customerId === customer.id && order.status === 'customer-confirmed').length;
+  let discount = categorySavings;
+  if (!customer.welcomeOfferRedeemedAt) {
+    discount += Math.min(50, Math.max(0, subtotal));
+  } else if (confirmedOrderCount > 0 && subtotal >= 1100) {
+    discount += Math.min(100, Math.max(0, subtotal));
+  }
+  discount = Math.min(discount, subtotal);
   const order = {
     id: randomUUID(),
     customerId: customer.id,
     customerName: customer.name,
     customerEmail: customer.email,
     customerPhone: customer.phone,
-    items: cart,
+    items: authoritativeItems,
     subtotal,
     discount,
     total: subtotal - discount,
@@ -514,10 +600,7 @@ async function handleCustomerOrders(request, response) {
     confirmedAt: null,
   };
   orders.push(order);
-  await mkdir(storageDirectory, { recursive: true });
-  const temporaryPath = `${ordersPath}.${randomUUID()}.tmp`;
-  await writeFile(temporaryPath, `${JSON.stringify(orders, null, 2)}\n`, 'utf8');
-  await rename(temporaryPath, ordersPath);
+  await atomicWriteJson(ordersPath, orders);
   sendJson(response, 201, { orderId: order.id, total: order.total });
 }
 
@@ -543,9 +626,13 @@ async function handleConfirmCustomerOrder(request, response, orderId) {
   }
   order.status = 'customer-confirmed';
   order.confirmedAt ||= new Date().toISOString();
-  const temporaryPath = `${ordersPath}.${randomUUID()}.tmp`;
-  await writeFile(temporaryPath, `${JSON.stringify(orders, null, 2)}\n`, 'utf8');
-  await rename(temporaryPath, ordersPath);
+  const customers = await readCustomers();
+  const customer = customers.find((item) => item.id === session.userId);
+  if (customer && !customer.welcomeOfferRedeemedAt) {
+    customer.welcomeOfferRedeemedAt = new Date().toISOString();
+    await saveCustomers(customers);
+  }
+  await atomicWriteJson(ordersPath, orders);
   sendJson(response, 200, { confirmed: true });
 }
 
@@ -585,9 +672,7 @@ async function handleAdminOrderDelete(request, response, orderId) {
     return;
   }
   orders.splice(orderIndex, 1);
-  const temporaryPath = `${ordersPath}.${randomUUID()}.tmp`;
-  await writeFile(temporaryPath, `${JSON.stringify(orders, null, 2)}\n`, 'utf8');
-  await rename(temporaryPath, ordersPath);
+  await atomicWriteJson(ordersPath, orders);
   sendJson(response, 200, { deleted: true });
 }
 
@@ -658,10 +743,7 @@ async function handleCustomerCart(request, response) {
     return;
   }
   savedCarts[session.userId] = cart;
-  await mkdir(storageDirectory, { recursive: true });
-  const temporaryPath = `${cartsPath}.${randomUUID()}.tmp`;
-  await writeFile(temporaryPath, `${JSON.stringify(savedCarts, null, 2)}\n`, 'utf8');
-  await rename(temporaryPath, cartsPath);
+  await atomicWriteJson(cartsPath, savedCarts);
   sendJson(response, 200, { saved: true });
 }
 
@@ -690,10 +772,7 @@ async function getPublicImages() {
 }
 
 async function writeManifest(manifest) {
-  await mkdir(storageDirectory, { recursive: true });
-  const temporaryPath = `${manifestPath}.tmp`;
-  await writeFile(temporaryPath, `${JSON.stringify(manifest, null, 2)}\n`, 'utf8');
-  await rename(temporaryPath, manifestPath);
+  await atomicWriteJson(manifestPath, manifest);
 }
 
 function isRewardTierList(value) {
@@ -736,10 +815,7 @@ async function getRewardTiers() {
 }
 
 async function saveRewardTiers(tiers) {
-  await mkdir(storageDirectory, { recursive: true });
-  const temporaryPath = `${rewardTiersPath}.tmp`;
-  await writeFile(temporaryPath, `${JSON.stringify(tiers, null, 2)}\n`, 'utf8');
-  await rename(temporaryPath, rewardTiersPath);
+  await atomicWriteJson(rewardTiersPath, tiers);
 }
 
 function isCatalogueConfiguration(value) {
@@ -784,9 +860,9 @@ async function getCatalogueConfiguration() {
   try {
     const configuration = JSON.parse(await readFile(cataloguePath, 'utf8'));
     if (!isCatalogueConfiguration(configuration)) throw new Error('Saved catalogue configuration is invalid.');
-    return configuration;
+    return { ...configuration, initialized: true };
   } catch (error) {
-    if (error.code === 'ENOENT') return { products: [], categoryOffers: [] };
+    if (error.code === 'ENOENT') return { products: [], categoryOffers: [], initialized: false };
     throw error;
   }
 }
@@ -818,10 +894,7 @@ async function handleCatalogueApi(request, response) {
     sendJson(response, 400, { error: 'Products and category offers must have valid unique IDs, names, prices, and discount percentages.' });
     return;
   }
-  await mkdir(storageDirectory, { recursive: true });
-  const temporaryPath = `${cataloguePath}.${randomUUID()}.tmp`;
-  await writeFile(temporaryPath, `${JSON.stringify(configuration, null, 2)}\n`, 'utf8');
-  await rename(temporaryPath, cataloguePath);
+  await atomicWriteJson(cataloguePath, configuration);
   sendJson(response, 200, configuration);
 }
 
@@ -837,6 +910,45 @@ function isPaymentSettings(value) {
     && upiIds[0].toLowerCase() !== upiIds[1].toLowerCase()
     && validUpiId(activeUpiId)
     && upiIds.includes(activeUpiId);
+}
+
+function isSiteStatus(value) {
+  return Boolean(value && typeof value === 'object' && !Array.isArray(value))
+    && typeof value.closed === 'boolean'
+    && typeof value.message === 'string'
+    && value.message.length <= 300;
+}
+
+async function getSiteStatus() {
+  try {
+    const value = JSON.parse(await readFile(siteStatusPath, 'utf8'));
+    return isSiteStatus(value) ? value : { closed: true, message: 'We are not accepting new orders right now.' };
+  } catch (error) {
+    if (error.code === 'ENOENT') return { closed: true, message: 'We are not accepting new orders right now.' };
+    throw error;
+  }
+}
+
+async function handleSiteStatusApi(request, response) {
+  if (request.method === 'GET') {
+    sendJson(response, 200, await getSiteStatus());
+    return;
+  }
+  if (request.method !== 'PUT') {
+    sendJson(response, 405, { error: 'Use GET to load or PUT to update the site status.' });
+    return;
+  }
+  if (!isSecureUpload(request) || !getSession(request, 'admin')) {
+    sendJson(response, 401, { error: 'Sign in as the administrator to update site status.' });
+    return;
+  }
+  const status = await parseJsonBody(request, response, 'Site status must contain valid JSON.');
+  if (!status || !isSiteStatus(status)) {
+    sendJson(response, 400, { error: 'Site status must include closed and message fields.' });
+    return;
+  }
+  await atomicWriteJson(siteStatusPath, status);
+  sendJson(response, 200, status);
 }
 
 async function getPaymentSettings() {
@@ -873,10 +985,7 @@ async function handlePaymentSettingsApi(request, response) {
     sendJson(response, 400, { error: 'Enter two different valid UPI IDs and select one as active.' });
     return;
   }
-  await mkdir(storageDirectory, { recursive: true });
-  const temporaryPath = `${paymentSettingsPath}.${randomUUID()}.tmp`;
-  await writeFile(temporaryPath, `${JSON.stringify(settings, null, 2)}\n`, 'utf8');
-  await rename(temporaryPath, paymentSettingsPath);
+  await atomicWriteJson(paymentSettingsPath, settings);
   sendJson(response, 200, settings);
 }
 
@@ -928,6 +1037,8 @@ async function serveStatic(response, pathname) {
       'Cache-Control': filePath.endsWith('index.html') ? 'no-cache' : 'public, max-age=3600',
       'Content-Type': mimeTypes[extname(filePath)] || 'application/octet-stream',
       'X-Content-Type-Options': 'nosniff',
+      'Referrer-Policy': 'strict-origin-when-cross-origin',
+      'X-Frame-Options': 'DENY',
     });
     response.end(contents);
   } catch (error) {
@@ -959,6 +1070,13 @@ async function handleWelcomeOfferRedemption(request, response) {
   const customer = customers.find((item) => item.id === session.userId);
   if (!customer) {
     sendJson(response, 404, { error: 'Customer account was not found.' });
+    return;
+  }
+  const orders = await readOrders();
+  const hasConfirmedOrder = orders.some((order) =>
+    order.customerId === customer.id && order.status === 'customer-confirmed');
+  if (!hasConfirmedOrder) {
+    sendJson(response, 409, { error: 'The welcome offer is redeemed only after an order is confirmed.' });
     return;
   }
   if (!customer.welcomeOfferRedeemedAt) {
@@ -1103,6 +1221,10 @@ const requestHandler = async (request, response) => {
     }
     if (url.pathname === '/api/payment-settings') {
       await handlePaymentSettingsApi(request, response);
+      return;
+    }
+    if (url.pathname === '/api/site-status') {
+      await handleSiteStatusApi(request, response);
       return;
     }
     if (url.pathname === '/api/customers') {

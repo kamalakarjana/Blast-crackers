@@ -62,7 +62,7 @@ const seed: Product[] = crackerCatalog.map((item, index) => ({
   category: item.category,
   price: parsePrice(item.price),
   pack: "",
-  image: productImagePaths[String(index + 1)] ?? "https://images.unsplash.com/photo-1533230399637-4f2a1d9d4f0c?auto=format&fit=crop&w=160&q=80",
+  image: productImagePaths[String(index + 1)] ?? "",
 }));
 const defaultCategories = Array.from(new Set(crackerCatalog.map((item) => item.category)));
 const isProductList = (value: unknown): value is Product[] =>
@@ -127,9 +127,7 @@ const migrateFamilyPack = <T extends Product>(product: T): T => {
   return migrated.pack === "As per product listing" ? { ...migrated, pack: "" } : migrated;
 };
 const mergeCatalogueProducts = (savedProducts: Product[]) => {
-  const productsById = new Map(seed.map((product) => [product.id, product]));
-  savedProducts.map(migrateFamilyPack).forEach((product) => productsById.set(product.id, product));
-  return [...productsById.values()];
+  return savedProducts.map(migrateFamilyPack);
 };
 const getInitialProducts = () => {
   const saved = readStorage<Product[]>("blast-products", []);
@@ -183,11 +181,13 @@ const getEarnedRewards = (tiers: RewardTier[], subtotal: number) =>
   tiers
     .filter((tier) => tier.enabled && tier.threshold <= subtotal)
     .sort((left, right) => left.threshold - right.threshold);
-const getApplicableOffer = (subtotal: number, customer: CustomerIdentity | null, offers: Offer[], orderCount: number) => {
+const getApplicableOffer = (subtotal: number, customer: CustomerIdentity | null, offers: Offer[]) => {
   if (subtotal <= 0) return undefined;
   const offer = customer?.welcomeOfferAvailable
     ? { id: "welcome" as const, title: "Welcome offer", description: "₹50 off your first order.", threshold: 0, discount: 50, enabled: true }
-    : offers.find((item) => item.enabled && subtotal >= item.threshold && orderCount > 0);
+    : customer?.repeatOfferAvailable
+      ? offers.find((item) => item.enabled && subtotal >= item.threshold)
+      : undefined;
   return offer ? { ...offer, discount: Math.min(offer.discount, subtotal) } : undefined;
 };
 const getCategoryOffer = (category: string, offers: CategoryOffer[]) =>
@@ -249,7 +249,7 @@ const rewardCopy = (tier: RewardTier) => [
   tier.bonusPack,
 ].filter(Boolean).join(" + ");
 type CustomerRegistration = { name: string; phone: string; email: string; password: string; consented: boolean };
-type CustomerIdentity = { id: string; name: string; phone: string; email: string; welcomeOfferAvailable: boolean };
+type CustomerIdentity = { id: string; name: string; phone: string; email: string; welcomeOfferAvailable: boolean; repeatOfferAvailable?: boolean };
 type CustomerRecord = CustomerIdentity & { registeredAt: string; consentedAt: string };
 type CustomerOrder = {
   id: string;
@@ -936,6 +936,7 @@ function App() {
   const [paymentSettings, setPaymentSettings] = useState<PaymentSettings>(defaultPaymentSettings);
   const [paymentSettingsReady, setPaymentSettingsReady] = useState(false);
   const [paymentSettingsError, setPaymentSettingsError] = useState("");
+  const [siteStatus, setSiteStatus] = useState({ closed: false, message: "We are not accepting new orders right now." });
   const [selectedProduct, setSelectedProduct] = useState<Product | null>(null);
   const [productStorageError, setProductStorageError] = useState("");
   const [catalogPdfError, setCatalogPdfError] = useState("");
@@ -951,7 +952,6 @@ function App() {
   const [categoryOffers, setCategoryOffers] = useState<CategoryOffer[]>([]);
   const [rewardTiers, setRewardTiers] = useState<RewardTier[]>(initialRewardTiers);
   const [rewardTiersError, setRewardTiersError] = useState("");
-  const [orderCount, setOrderCount] = useState(() => readStorage<number>("blast-order-count", 0));
   const [category, setCategory] = useState(() => {
     return categoryFromRoute(defaultCategories) || (defaultCategories.includes("Sparklers") ? "Sparklers" : defaultCategories[0] || "");
   });
@@ -978,6 +978,18 @@ function App() {
     document.documentElement.dataset.theme = theme;
     localStorage.setItem("blast-theme", JSON.stringify(theme));
   }, [theme]);
+  useEffect(() => {
+    let cancelled = false;
+    void fetch("/api/site-status")
+      .then((response) => readApiResult<{ closed: boolean; message: string }>(response))
+      .then((status) => {
+        if (!cancelled && typeof status.closed === "boolean" && typeof status.message === "string") {
+          setSiteStatus(status);
+        }
+      })
+      .catch(() => undefined);
+    return () => { cancelled = true; };
+  }, []);
   useEffect(() => {
     let cancelled = false;
     void fetch("/api/payment-settings")
@@ -1017,17 +1029,17 @@ function App() {
     let cancelled = false;
     void fetch("/api/catalogue")
       .then(async (response) => {
-        const result = await readApiResult<{ products: unknown; categoryOffers: unknown }>(response);
+        const result = await readApiResult<{ products: unknown; categoryOffers: unknown; initialized?: boolean }>(response);
         const savedProducts = result.products;
         const savedCategoryOffers = result.categoryOffers;
         if (!isProductList(savedProducts) || !isCategoryOfferList(savedCategoryOffers)) {
           throw new Error("Saved catalogue or category offers from the server are invalid.");
         }
-        return { products: savedProducts, categoryOffers: savedCategoryOffers };
+        return { products: savedProducts, categoryOffers: savedCategoryOffers, initialized: result.initialized !== false };
       })
       .then((result) => {
         if (cancelled) return;
-        const publicProducts = mergeCatalogueProducts(result.products);
+        const publicProducts = result.initialized ? mergeCatalogueProducts(result.products) : seed;
         setProducts(publicProducts);
         setCategoryOffers(result.categoryOffers);
         const requestedCategory = categoryFromRoute([...defaultCategories, ...result.products.map((product) => product.category)]);
@@ -1274,9 +1286,6 @@ function App() {
   useEffect(() => {
     localStorage.setItem("blast-offers", JSON.stringify(offers));
   }, [offers]);
-  useEffect(() => {
-    localStorage.setItem("blast-order-count", String(orderCount));
-  }, [orderCount]);
   const currentCart = useMemo(() => cart.map((item) => {
     const currentProduct = products.find((product) => product.id === item.id);
     return currentProduct ? { ...currentProduct, quantity: item.quantity } : item;
@@ -1302,7 +1311,7 @@ function App() {
     sum + (item.price - getProductOfferPrice(item, categoryOffers)) * item.quantity, 0);
   const targetOfferSpend = currentCart.reduce((sum, item) =>
     sum + (countsTowardTargetOffers(item, categoryOffers) ? getProductOfferPrice(item, categoryOffers) * item.quantity : 0), 0);
-  const activeOffer = getApplicableOffer(Math.max(0, subtotal - categorySavings), user, offers, orderCount);
+  const activeOffer = getApplicableOffer(Math.max(0, subtotal - categorySavings), user, offers);
   const total = Math.max(0, subtotal - categorySavings - (activeOffer?.discount || 0));
   const earnedRewardTiers = getEarnedRewards(rewardTiers, targetOfferSpend);
   const rewardCandleValue = earnedRewardTiers.reduce((sum, tier) => sum + tier.candleValue, 0);
@@ -1433,7 +1442,7 @@ function App() {
       : view === "admin-login" && adminAuthenticated
         ? "catalogue"
         : view;
-  const showClosureScreen = !isAdminView && renderedView !== "admin-login";
+  const showClosureScreen = siteStatus.closed && !isAdminView && renderedView !== "admin-login";
   const openAdmin = () => {
     navigate(adminAuthenticated ? "catalogue" : "admin-login");
   };
@@ -1525,7 +1534,7 @@ function App() {
       const cartSubtotal = restoredCart.reduce((sum, item) => sum + item.price * item.quantity, 0);
       const savedCategorySavings = restoredCart.reduce((sum, item) =>
         sum + (item.price - getProductOfferPrice(item, categoryOffers)) * item.quantity, 0);
-      const customerOffer = getApplicableOffer(Math.max(0, cartSubtotal - savedCategorySavings), identity, offers, orderCount);
+      const customerOffer = getApplicableOffer(Math.max(0, cartSubtotal - savedCategorySavings), identity, offers);
       const restoredTargetOfferSpend = restoredCart.reduce((sum, item) =>
         sum + (countsTowardTargetOffers(item, categoryOffers) ? getProductOfferPrice(item, categoryOffers) * item.quantity : 0), 0);
       const earned = getEarnedRewards(rewardTiers, restoredTargetOfferSpend);
@@ -1580,7 +1589,6 @@ function App() {
     }
     setPaymentOpen(false);
     setPendingOrderId("");
-    setOrderCount((count) => count + 1);
     setCart([]);
     alert("Payment successful. Your order has been recorded.");
     navigate("shop");
@@ -1592,7 +1600,7 @@ function App() {
           <div className="order-closure-card">
             <span className="order-closure-mark" aria-hidden="true">SLV</span>
             <p className="order-closure-kicker">SLV CRACKERS · SERVICE UPDATE</p>
-            <h1>We’re not accepting new orders right now.</h1>
+            <h1>{siteStatus.message}</h1>
             <p className="order-closure-delivery">Orders already accepted will be delivered by <strong>6:00 PM today.</strong></p>
             <p className="order-closure-thanks">Thank you for your understanding.</p>
           </div>
@@ -2686,11 +2694,14 @@ function AdminCustomersPage({ onBack }: { onBack: () => void }) {
   };
 
   useEffect(() => {
-    let cancelled = false;
-    void loadRecords().catch((cause: unknown) => {
-      if (!cancelled) setError(cause instanceof Error ? cause.message : "Customer records could not be loaded.");
-    });
-    return () => { cancelled = true; };
+    const initialize = async () => {
+      try {
+        await loadRecords();
+      } catch (cause) {
+        setError(cause instanceof Error ? cause.message : "Customer records could not be loaded.");
+      }
+    };
+    void initialize();
   }, []);
 
   const resetEditor = () => {
