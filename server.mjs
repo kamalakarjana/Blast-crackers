@@ -921,7 +921,8 @@ function isSiteStatus(value) {
 
 async function getSiteStatus() {
   try {
-    const value = JSON.parse(await readFile(siteStatusPath, 'utf8'));
+    const contents = await readFile(siteStatusPath, 'utf8');
+    const value = JSON.parse(contents.replace(/^\uFEFF/, '').trim());
     return isSiteStatus(value) ? value : { closed: true, message: 'We are not accepting new orders right now.' };
   } catch (error) {
     if (error.code === 'ENOENT') return { closed: true, message: 'We are not accepting new orders right now.' };
